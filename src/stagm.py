@@ -553,7 +553,7 @@ class STAGM:
     def draw_spatial(self, p: str = "") -> None:
         sq.pl.spatial_scatter(
             self.adata,
-            size=1.2,
+            size=1.8,
             figsize=(7, 7),
             color=["ground_truth", "domain"],
             save=p + str(self.args.slide) + ".pdf",
@@ -563,7 +563,7 @@ class STAGM:
         sq.pl.spatial_scatter(
             self.adata,
             color="domain",
-            size=1.2,
+            size=1.8,
             figsize=(7, 7),
             save=str(self.args.slide) + ".pdf",
         )

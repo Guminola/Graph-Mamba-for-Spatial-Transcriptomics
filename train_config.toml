@@ -83,3 +83,21 @@ num_neigh = 8
 num_clusters = 7
 activation = "relu"
 tau = 40
+
+[151675]
+seed = 39788
+num_epochs = 400
+num_gene = 3000
+num_neigh = 8
+num_clusters = 7
+activation = "prelu"
+tau = 40
+
+[151676]
+seed = 39788
+num_epochs = 400
+num_gene = 3000
+num_neigh = 8
+num_clusters = 7
+activation = "prelu"
+tau = 40
