@@ -13,5 +13,14 @@ SpaGCN/
 src/__pycache__/
 src/backup/
 Other_models/
+docs/plots/
+Other models/
+
+# Ignore specific
+STAGM-Xenium copy 2.ipynb
+STAGM-Xenium-Prime.ipynb
+STAGM-Xenium.ipynb
+_smoke_tmp.ipynb
+
 
 
