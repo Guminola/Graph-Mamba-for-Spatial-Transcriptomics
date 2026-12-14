@@ -1,11 +1,16 @@
 import argparse
 import random
+from pathlib import Path
 from time import perf_counter
 
+import matplotlib.pyplot as plt
+
 import numpy as np
+import pandas as pd
 import scanpy as sc
 import squidpy as sq
 import torch
+from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_matrix, issparse
 from sklearn import metrics
 from sklearn.cluster import KMeans
@@ -44,6 +49,39 @@ def seed_everything(seed: int) -> None:
 def generate_pseudo_labels(img_emb: np.ndarray, n_clusters: int = 300) -> torch.Tensor:
     kmeans = KMeans(n_clusters=n_clusters, random_state=0).fit(img_emb)
     return torch.tensor(kmeans.labels_)
+
+
+def _palette(n: int) -> list[str]:
+    return list(sc.pl.palettes.default_20 if n <= 20 else sc.pl.palettes.godsnot_102)
+
+
+def _save_figure(fig, name: str, png: bool = True, dpi: int = 300) -> None:
+    """Save `fig` under ``sc.settings.figdir`` as `name`, plus a transparent PNG copy when `png`."""
+    path = Path(sc.settings.figdir) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, bbox_inches="tight", transparent=True)
+    if png:
+        fig.savefig(path.with_suffix(".png"), dpi=dpi, bbox_inches="tight", transparent=True)
+
+
+def _scatter_figure(axes):
+    """Figure behind the axes returned by ``sq.pl.spatial_scatter(..., return_ax=True)``."""
+    return np.ravel(axes)[0].figure
+
+
+def _ordered_categorical(values: pd.Series) -> pd.Categorical:
+    """String categories in natural order (1, 2, …, 10 rather than 1, 10, 2); missing values stay missing."""
+    labels = (
+        values.astype(object)
+        .where(values.notna())
+        .map(lambda v: v if pd.isna(v) else str(v))
+    )
+    categories = list(pd.unique(labels.dropna()))
+    try:
+        categories.sort(key=float)
+    except ValueError:
+        categories.sort()
+    return pd.Categorical(labels, categories=categories)
 
 
 def _to_dense_array(matrix) -> np.ndarray:
@@ -550,23 +588,72 @@ class STAGM:
             print("SC:", sc_score)
             print("DB:", db_score)
 
-    def draw_spatial(self, p: str = "") -> None:
-        sq.pl.spatial_scatter(
-            self.adata,
-            size=1.8,
-            figsize=(7, 7),
-            color=["ground_truth", "domain"],
-            save=p + str(self.args.slide) + ".pdf",
-        )
+    def match_domain_colors(
+        self, reference: str | None = "ground_truth", key: str = "domain"
+    ) -> None:
+        """Colour each domain like the reference class it overlaps most.
 
-    def draw_single_spatial(self) -> None:
-        sq.pl.spatial_scatter(
+        Domains and reference classes are paired one-to-one by Hungarian matching
+        on their contingency table, so the same colour marks the same region in
+        both maps. Domains left without a partner (more domains than classes) get
+        the remaining palette colours. Colours are written to
+        ``adata.uns[f"{key}_colors"]`` and ``adata.uns[f"{reference}_colors"]``,
+        where scanpy and squidpy pick them up.
+        """
+        adata = self.adata
+        adata.obs[key] = _ordered_categorical(adata.obs[key])
+        domains = list(adata.obs[key].cat.categories)
+        if reference is None or reference not in adata.obs:
+            adata.uns[f"{key}_colors"] = _palette(len(domains))[: len(domains)]
+            return
+
+        adata.obs[reference] = _ordered_categorical(adata.obs[reference])
+        classes = list(adata.obs[reference].cat.categories)
+        ref_colors = _palette(len(classes))[: len(classes)]
+        adata.uns[f"{reference}_colors"] = ref_colors
+
+        labelled = adata.obs[reference].notna().to_numpy()
+        table = pd.crosstab(
+            adata.obs[key].astype(str).to_numpy()[labelled],
+            adata.obs[reference].astype(str).to_numpy()[labelled],
+        ).reindex(index=domains, columns=classes, fill_value=0)
+        rows, cols = linear_sum_assignment(-table.to_numpy())
+        matched = {domains[r]: ref_colors[c] for r, c in zip(rows, cols)}
+        spare = iter(
+            c
+            for c in list(sc.pl.palettes.default_20) + list(sc.pl.palettes.godsnot_102)
+            if c not in ref_colors
+        )
+        adata.uns[f"{key}_colors"] = [matched.get(d) or next(spare) for d in domains]
+
+    def draw_spatial(
+        self, p: str = "", reference: str | None = "ground_truth", png: bool = True, **kwargs
+    ) -> None:
+        """Domains next to `reference` (skipped when absent), colour-matched to it.
+
+        Saves a PDF and, when `png`, a transparent PNG. Extra keyword arguments go
+        to ``squidpy.pl.spatial_scatter`` (e.g. ``shape="square", size=1.0`` for
+        Visium HD bins).
+        """
+        self.match_domain_colors(reference)
+        has_reference = reference is not None and reference in self.adata.obs
+        axes = sq.pl.spatial_scatter(
+            self.adata,
+            **{"size": 1.8, "figsize": (7, 7), **kwargs},
+            color=[reference, "domain"] if has_reference else "domain",
+            return_ax=True,
+        )
+        _save_figure(_scatter_figure(axes), p + str(self.args.slide) + ".pdf", png)
+
+    def draw_single_spatial(self, png: bool = True) -> None:
+        axes = sq.pl.spatial_scatter(
             self.adata,
             color="domain",
             size=1.8,
             figsize=(7, 7),
-            save=str(self.args.slide) + ".pdf",
+            return_ax=True,
         )
+        _save_figure(_scatter_figure(axes), str(self.args.slide) + ".pdf", png)
 
     def draw_xenium_spatial(
         self,
@@ -575,6 +662,7 @@ class STAGM:
         dpi: int = 1000,
         p: str = "",
         save: str = "xenium",
+        png: bool = True,
     ) -> None:
         n_cells = self.adata.n_obs
         if n_cells > 200_000:
@@ -584,37 +672,34 @@ class STAGM:
                 "napari-spatialdata for interactive large-scale viewing."
             )
 
-        sq.pl.spatial_scatter(
+        axes = sq.pl.spatial_scatter(
             self.adata,
             shape=None,
             color=color,
             size=size,
             dpi=dpi,
             figsize=(7, 7),
-            save=p + save + ".pdf",
+            return_ax=True,
         )
+        _save_figure(_scatter_figure(axes), p + save + ".pdf", png, dpi=dpi)
 
-    def draw_umap(self) -> None:
+    def draw_umap(self, reference: str | None = "ground_truth", png: bool = True) -> None:
+        """UMAP of the embedding coloured by domain and by `reference` (when present), colour-matched."""
         print("start umap")
         sc.pp.neighbors(self.adata, use_rep="emb")
         sc.tl.umap(self.adata)
-        sc.pl.umap(
-            self.adata,
-            color="domain",
-            show=True,
-            save=str(self.args.slide) + "domain.pdf",
-        )
-        if getattr(self.args, "label", False):
-            sc.pl.umap(
-                self.adata,
-                color="ground_truth",
-                show=True,
-                save=str(self.args.slide) + "_label.pdf",
-            )
+        self.match_domain_colors(reference)
+        # scanpy's `save=` closes the figure, so save it ourselves before showing
+        ax = sc.pl.umap(self.adata, color="domain", show=False)
+        _save_figure(ax.figure, "umap" + str(self.args.slide) + "domain.pdf", png)
+        plt.show()
+        if reference is not None and reference in self.adata.obs:
+            ax = sc.pl.umap(self.adata, color=reference, show=False)
+            _save_figure(ax.figure, "umap" + str(self.args.slide) + "_label.pdf", png)
+            plt.show()
 
-    def draw_horizontal(self) -> None:
-        adata_batch_0 = self.adata[self.adata.obs["batch"] == "0", :]
-        sq.pl.spatial_scatter(adata_batch_0, color="domain", save="0.pdf")
-
-        adata_batch_1 = self.adata[self.adata.obs["batch"] == "1", :]
-        sq.pl.spatial_scatter(adata_batch_1, color="domain", save="1.pdf")
+    def draw_horizontal(self, png: bool = True) -> None:
+        for batch in ("0", "1"):
+            adata_batch = self.adata[self.adata.obs["batch"] == batch, :]
+            axes = sq.pl.spatial_scatter(adata_batch, color="domain", return_ax=True)
+            _save_figure(_scatter_figure(axes), batch + ".pdf", png)

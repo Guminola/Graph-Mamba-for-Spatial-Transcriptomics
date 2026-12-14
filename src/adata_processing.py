@@ -25,6 +25,23 @@ def generate_pseudo_labels(img_emb: np.ndarray, n_clusters: int) -> np.ndarray:
     return KMeans(n_clusters=n_clusters, random_state=0).fit(img_emb).labels_
 
 
+# STAGM only consumes the cell table (counts + centroids), so the Xenium reader
+# skips everything else unless `xenium_kwargs` asks for it. This matters for
+# Xenium Prime 5K bundles, whose transcripts and images run to many GB, and it
+# lets a partial bundle load: experiment.xenium, cell_feature_matrix.h5,
+# cells.parquet and cells.zarr.zip are the only files required.
+_XENIUM_TABLE_ONLY = {
+    "cells_boundaries": False,
+    "nucleus_boundaries": False,
+    "cells_labels": False,
+    "nucleus_labels": False,
+    "transcripts": False,
+    "morphology_mip": False,
+    "morphology_focus": False,
+    "aligned_images": False,
+}
+
+
 class _BaseAdataLoader:
     @staticmethod
     def _read_visium(
@@ -39,10 +56,95 @@ class _BaseAdataLoader:
         return adata
 
     @staticmethod
-    def _read_xenium(path: str, **kwargs) -> AnnData:
+    def _read_xenium_explorer(path: str, gex_only: bool = True) -> AnnData:
+        """Build the cell table from the Xenium Explorer zarr files.
+
+        Used for the lightweight ``*_xe_outs`` bundles, which ship
+        ``cell_feature_matrix.zarr.zip`` and ``cells.zarr.zip`` but not
+        ``cell_feature_matrix.h5`` / ``cells.parquet``.
+        """
+        import zarr
+        from spatialdata_io.readers.xenium import cell_id_str_from_prefix_suffix_uint32
+
+        def open_zip(name: str):
+            store = zarr.storage.ZipStore(os.path.join(path, name), read_only=True)
+            return zarr.open(store, mode="r")
+
+        features = open_zip("cell_feature_matrix.zarr.zip")["cell_features"]
+        attrs = dict(features.attrs)
+        n_cells, n_features = int(attrs["number_cells"]), int(attrs["number_features"])
+        # Stored feature-major: one row per feature, column indices are cells.
+        counts = csr_matrix(
+            (
+                features["data"][...].astype(np.float32),
+                features["indices"][...],
+                features["indptr"][...],
+            ),
+            shape=(n_features, n_cells),
+        ).T.tocsr()
+        counts.sort_indices()
+
+        feature_types = np.asarray(attrs["feature_types"]).astype(str)
+        is_gene = feature_types == "gene"
+        var = pd.DataFrame(
+            {
+                "gene_ids": np.asarray(attrs["feature_ids"]).astype(str),
+                "feature_types": np.where(is_gene, "Gene Expression", feature_types),
+            },
+            index=pd.Index(np.asarray(attrs["feature_keys"]).astype(str)),
+        )
+
+        cells = open_zip("cells.zarr.zip")
+        raw_ids = cells["cell_id"][...]
+        if raw_ids.ndim == 2:  # XOA >= 1.3: (prefix, dataset suffix) pairs
+            cell_ids = cell_id_str_from_prefix_suffix_uint32(
+                raw_ids[:, 0], raw_ids[:, 1]
+            )
+        else:
+            cell_ids = raw_ids
+        summary = pd.DataFrame(
+            cells["cell_summary"][...],
+            columns=list(cells["cell_summary"].attrs["column_names"]),
+        )
+
+        obs = pd.DataFrame(
+            {"cell_id": np.asarray(cell_ids).astype(str)},
+            index=pd.Index(np.asarray(cell_ids).astype(str)),
+        )
+        obs["transcript_counts"] = np.asarray(counts[:, is_gene].sum(axis=1)).ravel()
+        obs["total_counts"] = np.asarray(counts.sum(axis=1)).ravel()
+        for column in ("cell_area", "nucleus_area", "z_level", "nucleus_count"):
+            if column in summary:
+                obs[column] = summary[column].to_numpy()
+
+        adata = AnnData(X=counts, obs=obs, var=var)
+        adata.obsm["spatial"] = summary[
+            ["cell_centroid_x", "cell_centroid_y"]
+        ].to_numpy()
+        if gex_only:
+            adata = adata[:, is_gene].copy()
+        return adata
+
+    @classmethod
+    def _read_xenium(cls, path: str, **kwargs) -> AnnData:
+        has_table_files = all(
+            os.path.exists(os.path.join(path, name))
+            for name in ("cell_feature_matrix.h5", "cells.parquet")
+        )
+        if not has_table_files:
+            print("no cell_feature_matrix.h5/cells.parquet: reading Explorer zarr files")
+            adata = cls._read_xenium_explorer(path, kwargs.get("gex_only", True))
+            adata.var_names_make_unique()
+            return adata
+
         from spatialdata_io import xenium as read_xenium_bundle
 
-        sdata = read_xenium_bundle(path, **kwargs)
+        with warnings.catch_warnings():
+            # Expected when the labels the table annotates are not loaded.
+            warnings.filterwarnings(
+                "ignore", message="The table is annotating", category=UserWarning
+            )
+            sdata = read_xenium_bundle(path, **{**_XENIUM_TABLE_ONLY, **kwargs})
         adata = sdata.tables["table"]
         adata.var_names_make_unique()
         return adata
